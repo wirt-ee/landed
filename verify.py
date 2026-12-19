@@ -51,6 +51,8 @@ SIG_FIELDS = ("sig", "sig_ed25519")
 def canonical_bytes(receipt):
     """The exact bytes the service signs. Receipts are untrusted input:
     only the listed signature fields are removed, nothing else."""
+    if not isinstance(receipt, dict):
+        raise ValueError("receipt must be a JSON object")
     core = {k: v for k, v in receipt.items() if k not in SIG_FIELDS}
     return json.dumps(core, sort_keys=True, separators=(",", ":")).encode(
         "utf-8"
@@ -59,6 +61,8 @@ def canonical_bytes(receipt):
 
 def verify(receipt, pubkey_hex):
     """Returns (bool valid, str detail)."""
+    if not isinstance(receipt, dict):
+        return False, "receipt must be a JSON object"
     try:
         from cryptography.hazmat.primitives.asymmetric.ed25519 import (
             Ed25519PublicKey,

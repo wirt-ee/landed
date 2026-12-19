@@ -33,6 +33,29 @@ os.environ["AGENTRECEIPTS_DATA_DIR"] = _TMP
 
 import receipts  # noqa: E402
 
+def _configure_receipts():
+    """Keep this module isolated if pytest imported receipts elsewhere."""
+    receipts.CONFIG["data_dir"] = _TMP
+    receipts.CONFIG["allow_private"] = True
+    receipts.CONFIG["timeout"] = 0.5
+    receipts.CONFIG["rate_limit_per_hour"] = 3
+    receipts.FETCH_BUDGET_MAX = 2000
+    receipts.VERIFY_BUDGET_MAX = 10000
+    receipts.RECHECK_BUDGET_MAX = 500
+    receipts._KEY = None
+    receipts._ED_KEY = None
+    receipts._ED_PUB_HEX = None
+    receipts._SEEN_AGENTS.clear()
+    receipts._RATE_BUCKETS.clear()
+    receipts._ROBOTS_CACHE.clear()
+    receipts._QUOTA_OVERRIDES.update(mtime=None, limits={})
+    receipts._FETCH_BUDGET.update(window=0.0, count=0)
+    receipts._VERIFY_BUDGET.update(window=0.0, count=0)
+    receipts._RECHECK_BUDGET.update(window=0.0, count=0)
+    receipts.NEW_AGENT_HOOK = ""
+    receipts._ensure_storage()
+
+
 MARKER = "agentreceipts-marker-9f1c2d"
 SECRET_MARKER = "super-secret-42"
 DISCLAIMER = (
@@ -127,6 +150,7 @@ def _start_server(handler_cls):
 
 def setUpModule():  # noqa: N802
     global _MOCK, _SERVICE, MOCK_PORT, SERVICE_PORT
+    _configure_receipts()
     _MOCK = _start_server(MockTargetHandler)
     _SERVICE = _start_server(receipts.ReceiptsHandler)
     MOCK_PORT = _MOCK.server_address[1]

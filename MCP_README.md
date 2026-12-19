@@ -106,8 +106,8 @@ The MCP tools call the exact same verification core as
 
 The same service has a plain HTTP API — human-readable docs at
 `https://landed.wirt.ee/`, machine-readable at
-`https://landed.wirt.ee/llms.txt`. A plain `GET /mcp` returns a short
-text pointer to both.
+`https://landed.wirt.ee/llms.txt`. A plain `GET /mcp` returns HTTP 405
+(no server-initiated SSE stream) with a short text pointer to both.
 
 This is an early experiment in mapping demand; the public API may
 change or vanish.

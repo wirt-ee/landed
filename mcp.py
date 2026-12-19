@@ -16,8 +16,9 @@ run exactly the same code and share the same abuse limits.
 Transport: MCP Streamable HTTP (protocol 2025-03-26). POST /mcp speaks
 JSON-RPC 2.0 (initialize, notifications/initialized, tools/list, tools/call,
 ping) and replies with a single application/json response (no SSE stream:
-this server has no server-initiated messages). GET /mcp returns a tiny
-plain-text pointer to the docs. The server is stateless — no session ids.
+this server has no server-initiated messages). GET /mcp returns 405
+Method Not Allowed (no SSE stream) with a tiny plain-text pointer to the
+docs. The server is stateless — no session ids.
 
 No network calls of its own: all fetching is done by the receipts core.
 No requester data is logged or stored.
@@ -216,6 +217,28 @@ def _is_str(v, limit=0):
     return isinstance(v, str) and 0 < len(v) <= limit
 
 
+def _valid_text(value, limit, allow_controls=False):
+    if not isinstance(value, str) or not (0 < len(value) <= limit):
+        return False
+    for ch in value:
+        cp = ord(ch)
+        if cp == 0 or 0xD800 <= cp <= 0xDFFF:
+            return False
+        if not allow_controls and (cp < 0x20 or cp == 0x7F or 0x80 <= cp <= 0x9F):
+            return False
+    return True
+
+
+def _valid_optional_text(value, limit=32 * 1024):
+    if value is None:
+        return True
+    if not isinstance(value, str) or len(value) > limit:
+        return False
+    return not any(
+        ord(ch) == 0 or 0xD800 <= ord(ch) <= 0xDFFF for ch in value
+    )
+
+
 def _call_verify_write(handler, args):
     core = _core_module(handler)
     agent = args.get("agent")
@@ -225,40 +248,52 @@ def _call_verify_write(handler, args):
     expect = args.get("expect")
 
     if (
-        not _is_str(agent, 200)
-        or not _is_str(action, 500)
-        or not _is_str(url, 2048)
+        not _valid_text(agent, 200)
+        or not _valid_text(action, 500)
+        or not _valid_text(url, 2048)
     ):
         return _tool_result(
             "invalid arguments: 'agent' (<=200 chars), 'action' (<=500) "
             "and 'url' (<=2048) are required non-empty strings",
             is_error=True,
         )
-    if not (url.startswith("http://") or url.startswith("https://")):
+    lower_url = url.lower()
+    if not (lower_url.startswith("http://") or
+            lower_url.startswith("https://")):
         return _tool_result(
             "invalid arguments: 'url' must be http or https", is_error=True
         )
-    if note is not None and not isinstance(note, str):
+    if not _valid_optional_text(note):
         return _tool_result(
             "invalid arguments: 'note' must be a string", is_error=True
         )
-    if expect is not None and (not isinstance(expect, str) or not expect):
+    if expect is not None and not _valid_text(
+        expect, 32 * 1024, allow_controls=True
+    ):
         return _tool_result(
             "invalid arguments: 'expect' must be a non-empty string if "
             "supplied",
             is_error=True,
         )
-    if not core._rate_allow(agent):
+    allowed, limit = core._rate_check(agent)
+    if not allowed:
         return _tool_result(
             "rate-limit-exceeded: %d verifications per agent name per "
-            "hour; call once per action, do not poll"
-            % core.CONFIG["rate_limit_per_hour"],
+            "hour; call once per action, do not poll" % limit,
+            is_error=True,
+        )
+    if not core._verify_budget_allow():
+        return _tool_result(
+            "verify-budget-exceeded: global verification budget reached; "
+            "try again later",
             is_error=True,
         )
 
     status, found, _err, obs = core.verify_target(url, expect)
     receipt = core.build_receipt(agent, action, url, status, found, obs)
-    core._store_receipt(receipt, note, expect)
+    is_new_agent = core._store_receipt(receipt, note, expect)
+    if is_new_agent and status != "error:fetch-budget-exceeded":
+        core._notify_new_agent(agent, is_new=True)
     blocks = [{"type": "text", "text": json.dumps(receipt)}]
     if not found:
         blocks.append(
@@ -281,7 +316,7 @@ def _call_verify_write(handler, args):
 def _call_get_receipt(handler, args):
     core = _core_module(handler)
     receipt_id = args.get("receipt_id")
-    if not _is_str(receipt_id, 128):
+    if not _valid_text(receipt_id, 128):
         return _tool_result(
             "invalid arguments: 'receipt_id' is a required non-empty "
             "string",
@@ -291,6 +326,12 @@ def _call_get_receipt(handler, args):
     if receipt is None:
         return _tool_result(
             "receipt-not-found: no receipt with id %r" % receipt_id,
+            is_error=True,
+        )
+    if not core._recheck_budget_allow():
+        return _tool_result(
+            "recheck-budget-exceeded: global recheck budget reached; "
+            "try again later",
             is_error=True,
         )
     # fresh re-verification NOW — same semantics as GET /v1/receipt/<id>,
@@ -306,7 +347,7 @@ def _call_get_receipt(handler, args):
 def _call_read_log(handler, args):
     core = _core_module(handler)
     agent = args.get("agent")
-    if not _is_str(agent, 200):
+    if not _valid_text(agent, 200):
         return _tool_result(
             "invalid arguments: 'agent' is a required non-empty string "
             "(<=200 chars)",
@@ -347,8 +388,10 @@ def _handle_initialize(id_, params):
     requested = None
     if isinstance(params, dict):
         requested = params.get("protocolVersion")
-    # Speak our version; tell the client which one we chose.
-    version = PROTOCOL_VERSION
+    # Negotiate: echo the client's version only if we support it; otherwise
+    # advertise the version we do support (client decides compatibility).
+    supported = (PROTOCOL_VERSION,)
+    version = requested if requested in supported else PROTOCOL_VERSION
     return _rpc_result(
         id_,
         {
@@ -425,16 +468,14 @@ def _send_text(handler, code, text):
 
 
 def _read_json_body(handler):
+    """Use the mounting receipts handler's robust body reader so chunked
+    bodies and keep-alive desync are handled identically to the HTTP API."""
     try:
-        length = int(handler.headers.get("Content-Length") or 0)
-    except ValueError:
-        return None
-    if length < 0 or length > MAX_BODY_BYTES:
-        return None
-    raw = handler.rfile.read(length) if length else b""
-    try:
-        return json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+        obj, _err = handler._read_json_body(
+            MAX_BODY_BYTES, require_object=False
+        )
+        return obj
+    except Exception:
         return None
 
 
@@ -476,7 +517,18 @@ def _do_post(handler):
 
 
 def _do_get(handler):
-    _send_text(handler, 200, POINTER_TEXT)
+    # Streamable HTTP GET /mcp is only for server-initiated SSE streams;
+    # this stateless server has none, so return 405 while keeping the
+    # human-readable pointer as the response body.
+    payload = POINTER_TEXT.encode("utf-8")
+    handler.send_response(405)
+    handler.send_header("Allow", "POST")
+    handler.send_header("Content-Type", "text/plain; charset=utf-8")
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    handler.send_header("Content-Length", str(len(payload)))
+    handler.send_header("Cache-Control", "no-store")
+    handler.end_headers()
+    handler.wfile.write(payload)
 
 
 def handle(handler, method):
@@ -485,7 +537,10 @@ def handle(handler, method):
     Returns True when the request path is /mcp and it has been fully
     handled; the caller must not process the request further.
     """
-    parts = urllib.parse.urlsplit(handler.path)
+    try:
+        parts = urllib.parse.urlsplit(handler.path)
+    except ValueError:
+        return False
     if parts.path not in ("/mcp", "/mcp/"):
         return False
     if method == "GET":
@@ -494,7 +549,7 @@ def handle(handler, method):
         _do_post(handler)
     else:
         handler.send_response(405)
-        handler.send_header("Allow", "GET, POST")
+        handler.send_header("Allow", "POST")
         handler.send_header("Content-Length", "0")
         handler.end_headers()
     return True

@@ -17,6 +17,7 @@ No network: the verification target is a local mock HTTP server on
 Python stdlib only. Run: python3 test_mcp.py
 """
 
+import atexit
 import http.client
 import http.server
 import json
@@ -27,6 +28,8 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+import unittest
 import urllib.parse
 
 RUN_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -37,6 +40,9 @@ RUN_DIR = os.path.dirname(os.path.abspath(__file__))
 _TMP = tempfile.mkdtemp(prefix="mcp-test-")
 os.environ["AGENTRECEIPTS_ALLOW_PRIVATE"] = "1"
 os.environ["AGENTRECEIPTS_DATA_DIR"] = os.path.join(_TMP, "data")
+os.environ["AGENTRECEIPTS_TIMEOUT"] = "10"
+os.environ["AGENTRECEIPTS_RATE_LIMIT_PER_HOUR"] = "60"
+os.environ["AGENTRECEIPTS_FETCH_BUDGET"] = "100000"
 
 # Build a deployment-shaped copy: pristine receipts.py + mcp.py + patch.
 DEPLOY_DIR = os.path.join(_TMP, "deployed")
@@ -57,12 +63,70 @@ sys.path.insert(0, DEPLOY_DIR)
 import receipts  # noqa: E402  (must be imported after env + sys.path setup)
 import mcp  # noqa: E402
 
+def _configure_receipts():
+    """Keep this module isolated if pytest imported receipts elsewhere."""
+    receipts.CONFIG["data_dir"] = os.environ["AGENTRECEIPTS_DATA_DIR"]
+    receipts.CONFIG["allow_private"] = True
+    receipts.CONFIG["timeout"] = 10.0
+    receipts.CONFIG["rate_limit_per_hour"] = 60
+    receipts.FETCH_BUDGET_MAX = 100000
+    receipts.VERIFY_BUDGET_MAX = 10000
+    receipts.RECHECK_BUDGET_MAX = 500
+    receipts._KEY = None
+    receipts._ED_KEY = None
+    receipts._ED_PUB_HEX = None
+    receipts._SEEN_AGENTS.clear()
+    receipts._RATE_BUCKETS.clear()
+    receipts._ROBOTS_CACHE.clear()
+    receipts._QUOTA_OVERRIDES.update(mtime=None, limits={})
+    receipts._FETCH_BUDGET.update(window=0.0, count=0)
+    receipts._VERIFY_BUDGET.update(window=0.0, count=0)
+    receipts._RECHECK_BUDGET.update(window=0.0, count=0)
+    receipts.NEW_AGENT_HOOK = os.environ.get(
+        "AGENTRECEIPTS_NEW_AGENT_NOTIFY", ""
+    )
+    receipts._ensure_storage()
+    mcp.set_core(receipts)
+
 SENTINEL = "UNIQUE-SENTINEL-a91f3c"
 MOCK_PORT = None
 SERVICE_PORT = None
+_MOCK_SRV = None
+_SERVICE_SRV = None
 
 _PASSED = 0
 _FAILED = []
+
+
+def _setup_servers():
+    global MOCK_PORT, SERVICE_PORT, _MOCK_SRV, _SERVICE_SRV
+    if _SERVICE_SRV is not None:
+        return
+    _configure_receipts()
+    _MOCK_SRV = start_server(MockTargetHandler)
+    MOCK_PORT = _MOCK_SRV.server_address[1]
+    _SERVICE_SRV = start_server(receipts.ReceiptsHandler)
+    SERVICE_PORT = _SERVICE_SRV.server_address[1]
+
+
+def _teardown_servers():
+    global _MOCK_SRV, _SERVICE_SRV
+    if _SERVICE_SRV is not None:
+        _SERVICE_SRV.shutdown()
+        _SERVICE_SRV.server_close()
+        _SERVICE_SRV = None
+    if _MOCK_SRV is not None:
+        _MOCK_SRV.shutdown()
+        _MOCK_SRV.server_close()
+        _MOCK_SRV = None
+
+
+def _cleanup_tmp():
+    shutil.rmtree(_TMP, ignore_errors=True)
+
+
+atexit.register(_cleanup_tmp)
+atexit.register(_teardown_servers)
 
 
 def check(name, condition, detail=""):
@@ -165,7 +229,7 @@ def tool_payload(resp):
 # Tests
 # --------------------------------------------------------------------------
 
-def test_initialize_handshake():
+def run_initialize_handshake():
     print("initialize handshake:")
     status, resp = rpc(
         "initialize",
@@ -202,7 +266,7 @@ def test_initialize_handshake():
     check("ping -> empty result", status == 200 and resp.get("result") == {})
 
 
-def test_tools_list():
+def run_tools_list():
     print("tools/list:")
     status, resp = rpc("tools/list")
     tools = resp.get("result", {}).get("tools", [])
@@ -225,7 +289,7 @@ def test_tools_list():
     )
 
 
-def test_verify_write_against_mock():
+def run_verify_write_against_mock():
     print("tools/call verify_write (local mock target):")
     url = "http://127.0.0.1:%d/article" % MOCK_PORT
     status, resp = tool_call(
@@ -253,7 +317,7 @@ def test_verify_write_against_mock():
     return receipt
 
 
-def test_verify_write_not_found():
+def run_verify_write_not_found():
     print("tools/call verify_write with absent expect:")
     url = "http://127.0.0.1:%d/article" % MOCK_PORT
     status, resp = tool_call(
@@ -272,7 +336,7 @@ def test_verify_write_not_found():
           and resp["result"]["content"][1]["text"].startswith("found=false"))
 
 
-def test_get_receipt(receipt):
+def run_get_receipt(receipt):
     print("tools/call get_receipt:")
     status, resp = tool_call(
         "get_receipt", {"receipt_id": receipt["receipt_id"]}
@@ -294,7 +358,7 @@ def test_get_receipt(receipt):
           and "receipt-not-found" in resp["result"]["content"][0]["text"])
 
 
-def test_read_log():
+def run_read_log():
     print("tools/call read_log:")
     status, resp = tool_call("read_log", {"agent": "mcp-test/agent-1"})
     check("HTTP 200", status == 200)
@@ -307,7 +371,7 @@ def test_read_log():
           tool_payload(resp).get("count") == 0)
 
 
-def test_rate_limit():
+def run_rate_limit():
     print("rate limit (60/name/hour, same core as HTTP API):")
     global receipt_of_limited
     limit = receipts.CONFIG["rate_limit_per_hour"]
@@ -345,17 +409,24 @@ def test_rate_limit():
         receipts.CONFIG["rate_limit_per_hour"] = limit
 
 
-def test_get_pointer():
-    print("GET /mcp plain-text pointer:")
+def run_get_pointer():
+    print("GET /mcp plain-text pointer (405 per Streamable HTTP):")
     status, headers, raw = http_request("GET", "/mcp")
     text = raw.decode()
-    check("HTTP 200 text/plain",
-          status == 200 and headers.get("content-type", "").startswith("text/plain"))
+    check("HTTP 405 text/plain with Allow: POST",
+          status == 405
+          and headers.get("allow") == "POST"
+          and headers.get("content-type", "").startswith("text/plain"))
     check("points at the fleet URL", "https://landed.wirt.ee/mcp" in text)
     check("points at the docs", "llms.txt" in text)
+    status, headers, raw = http_request(
+        "PUT", "/mcp", body=b"{}", headers={"Content-Type": "application/json"}
+    )
+    check("PUT /mcp -> 405 with Allow: POST",
+          status == 405 and headers.get("allow") == "POST")
 
 
-def test_error_handling():
+def run_error_handling():
     print("JSON-RPC error handling:")
     status, headers, raw = http_request(
         "POST", "/mcp", body=b"{not json",
@@ -390,7 +461,7 @@ def test_error_handling():
     )
 
 
-def test_http_api_still_works():
+def run_http_api_still_works():
     print("plain HTTP API unaffected by the mount:")
     url = "http://127.0.0.1:%d/article" % MOCK_PORT
     status, headers, raw = http_request(
@@ -414,27 +485,90 @@ def test_http_api_still_works():
           status == 200 and log.get("count", 0) >= 1)
 
 
-def main():
-    global MOCK_PORT, SERVICE_PORT
-    mock = start_server(MockTargetHandler)
-    MOCK_PORT = mock.server_address[1]
-    service = start_server(receipts.ReceiptsHandler)
-    SERVICE_PORT = service.server_address[1]
+def run_mcp_fixes():
+    print("MCP fixes:")
+    status, resp = rpc("initialize", {"protocolVersion": "2024-11-05"})
+    check("unsupported requested protocol version -> server version",
+          resp["result"]["protocolVersion"] == mcp.PROTOCOL_VERSION)
+    status, resp = tool_call(
+        "verify_write",
+        {"agent": "\ud800", "action": "x", "url": "http://example.com/"},
+    )
+    check("surrogate agent rejected as tool error",
+          resp["result"].get("isError") is True)
+    # per-agent override limit is reflected in the 429 text
+    quota_path = os.path.join(receipts.CONFIG["data_dir"],
+                              "quota_overrides.json")
+    with open(quota_path, "w") as fh:
+        json.dump({"mcp-override": 1}, fh)
+    receipts._QUOTA_OVERRIDES["mtime"] = None
+    receipts._RATE_BUCKETS.clear()
     try:
-        test_initialize_handshake()
-        test_tools_list()
-        receipt = test_verify_write_against_mock()
-        test_verify_write_not_found()
-        test_get_receipt(receipt)
-        test_read_log()
-        test_rate_limit()
-        test_get_pointer()
-        test_error_handling()
-        test_http_api_still_works()
+        url = "http://127.0.0.1:%d/article" % MOCK_PORT
+        tool_call("verify_write",
+                  {"agent": "mcp-override", "action": "x", "url": url})
+        status, resp = tool_call(
+            "verify_write",
+            {"agent": "mcp-override", "action": "x", "url": url},
+        )
+        text = resp["result"]["content"][0]["text"]
+        check("MCP 429 message reports override limit",
+              "1 verifications" in text, text)
     finally:
-        service.shutdown()
-        mock.shutdown()
-        shutil.rmtree(_TMP, ignore_errors=True)
+        try:
+            os.remove(quota_path)
+        except OSError:
+            pass
+        receipts._QUOTA_OVERRIDES["mtime"] = None
+        receipts._QUOTA_OVERRIDES["limits"] = {}
+        receipts._RATE_BUCKETS.clear()
+    # new-agent notification must fire for MCP verify_write
+    hook_file = os.path.join(_TMP, "mcp_hook_fired.txt")
+    hook = os.path.join(_TMP, "mcp_hook.sh")
+    with open(hook, "w") as fh:
+        fh.write("#!/bin/bash\necho \"$1\" >> %s\n" % hook_file)
+    os.chmod(hook, 0o755)
+    if os.path.exists(hook_file):
+        os.remove(hook_file)
+    old_hook = receipts.NEW_AGENT_HOOK
+    receipts.NEW_AGENT_HOOK = hook
+    receipts._SEEN_AGENTS.discard("mcp-test/new-hook")
+    try:
+        url = "http://127.0.0.1:%d/article" % MOCK_PORT
+        tool_call(
+            "verify_write",
+            {"agent": "mcp-test/new-hook", "action": "x", "url": url},
+        )
+        deadline = time.time() + 5
+        while time.time() < deadline and not os.path.exists(hook_file):
+            time.sleep(0.1)
+        fired = []
+        if os.path.exists(hook_file):
+            with open(hook_file) as fh:
+                fired = fh.read().split()
+        check("MCP verify_write fires new-agent hook once",
+              fired.count("mcp-test/new-hook") == 1, str(fired))
+    finally:
+        receipts.NEW_AGENT_HOOK = old_hook
+        receipts._SEEN_AGENTS.discard("mcp-test/new-hook")
+
+
+def main():
+    _setup_servers()
+    try:
+        run_initialize_handshake()
+        run_tools_list()
+        receipt = run_verify_write_against_mock()
+        run_verify_write_not_found()
+        run_get_receipt(receipt)
+        run_read_log()
+        run_rate_limit()
+        run_get_pointer()
+        run_error_handling()
+        run_http_api_still_works()
+        run_mcp_fixes()
+    finally:
+        _teardown_servers()
     print()
     print("passed: %d, failed: %d" % (_PASSED, len(_FAILED)))
     if _FAILED:
@@ -442,6 +576,32 @@ def main():
         return 1
     print("ALL TESTS PASSED")
     return 0
+
+
+class TestMCPChecks(unittest.TestCase):
+    """Pytest entry point: runs the same ordered checks as main()."""
+
+    @classmethod
+    def setUpClass(cls):
+        _setup_servers()
+
+    @classmethod
+    def tearDownClass(cls):
+        _teardown_servers()
+
+    def test_all_mcp_checks(self):
+        run_initialize_handshake()
+        run_tools_list()
+        receipt = run_verify_write_against_mock()
+        run_verify_write_not_found()
+        run_get_receipt(receipt)
+        run_read_log()
+        run_rate_limit()
+        run_get_pointer()
+        run_error_handling()
+        run_http_api_still_works()
+        run_mcp_fixes()
+        self.assertEqual(_FAILED, [])
 
 
 if __name__ == "__main__":

@@ -24,6 +24,8 @@ import ipaddress
 import json
 import mcp
 import os
+import queue
+import re
 import secrets
 import socket
 import sqlite3
@@ -55,17 +57,40 @@ MAX_REDIRECTS = 3
 # limits alone do not bound a many-name abuser. This does.
 FETCH_BUDGET_MAX = int(os.environ.get("AGENTRECEIPTS_FETCH_BUDGET", "2000"))
 _FETCH_BUDGET = {"window": 0.0, "count": 0}
+_BUDGET_LOCK = threading.Lock()
+# global request budget: bounds receipt rows and new-agent hooks even when
+# the outbound-fetch budget is exhausted or many unique names are used.
+VERIFY_BUDGET_MAX = int(os.environ.get("AGENTRECEIPTS_VERIFY_BUDGET", "10000"))
+_VERIFY_BUDGET = {"window": 0.0, "count": 0}
+_VERIFY_BUDGET_LOCK = threading.Lock()
+
+
+def _window_allow(bucket, lock, maximum):
+    now = time.time()
+    with lock:
+        if now - bucket["window"] > 3600:
+            bucket["window"] = now
+            bucket["count"] = 0
+        if bucket["count"] >= maximum:
+            return False
+        bucket["count"] += 1
+        return True
 
 
 def _budget_allow():
-    now = time.time()
-    if now - _FETCH_BUDGET["window"] > 3600:
-        _FETCH_BUDGET["window"] = now
-        _FETCH_BUDGET["count"] = 0
-    if _FETCH_BUDGET["count"] >= FETCH_BUDGET_MAX:
-        return False
-    _FETCH_BUDGET["count"] += 1
-    return True
+    return _window_allow(_FETCH_BUDGET, _BUDGET_LOCK, FETCH_BUDGET_MAX)
+
+
+def _verify_budget_allow():
+    return _window_allow(
+        _VERIFY_BUDGET, _VERIFY_BUDGET_LOCK, VERIFY_BUDGET_MAX
+    )
+
+
+def _recheck_budget_allow():
+    return _window_allow(
+        _RECHECK_BUDGET, _RECHECK_BUDGET_LOCK, RECHECK_BUDGET_MAX
+    )
 ROBOTS_CACHE_TTL = 300  # seconds
 DISCLAIMER = (
     "This is an early experiment in mapping demand; the public API may "
@@ -97,7 +122,13 @@ _ED_KEY = None            # Ed25519 private key (loaded at start)
 _ED_PUB_HEX = None        # its public half, hex, published at /v1/pubkey
 _DB_LOCK = threading.Lock()
 _RATE_LOCK = threading.Lock()
+_SEEN_LOCK = threading.Lock()
 _ROBOTS_LOCK = threading.Lock()
+RECHECK_BUDGET_MAX = int(
+    os.environ.get("AGENTRECEIPTS_RECHECK_BUDGET", "500")
+)
+_RECHECK_BUDGET = {"window": 0.0, "count": 0}
+_RECHECK_BUDGET_LOCK = threading.Lock()
 _RATE_BUCKETS = {}  # agent name -> list of request timestamps
 _ROBOTS_CACHE = {}  # (scheme, netloc) -> (fetched_at, blocked)
 
@@ -215,22 +246,38 @@ _SEEN_AGENTS = set()
 
 
 def _init_seen_agents():
+    """Load existing agent names so restarts do not re-fire adoption hooks."""
     try:
-        with _db() as conn:
-            for (a,) in conn.execute("select distinct agent from receipts"):
-                _SEEN_AGENTS.add(a)
-    except Exception:  # noqa: BLE001
-        pass
+        _ensure_storage()
+        with _DB_LOCK:
+            conn = sqlite3.connect(_db_path())
+            try:
+                names = [a for (a,) in conn.execute(
+                    "select distinct agent from receipts"
+                )]
+            finally:
+                conn.close()
+        with _SEEN_LOCK:
+            _SEEN_AGENTS.update(names)
+    except Exception as e:  # noqa: BLE001
+        print("init_seen_agents_error: " + repr(e), file=sys.stderr)
 
 
-def _notify_new_agent(agent):
+def _notify_new_agent(agent, is_new=None):
     """Push once when an unknown agent name makes its first verify.
-    Internal prefixes never trigger it."""
+    Internal prefixes never trigger it. When is_new is supplied by the
+    storage path (race-free first-receipt check), no in-memory set grows."""
     if not NEW_AGENT_HOOK or agent.startswith("landed-"):
         return
-    if agent in _SEEN_AGENTS:
+    if is_new is False:
         return
-    _SEEN_AGENTS.add(agent)
+    added_to_seen = False
+    if is_new is None:
+        with _SEEN_LOCK:
+            if agent in _SEEN_AGENTS:
+                return
+            _SEEN_AGENTS.add(agent)
+            added_to_seen = True
     try:
         subprocess.Popen([NEW_AGENT_HOOK, agent],
                          stdout=subprocess.DEVNULL,
@@ -238,14 +285,22 @@ def _notify_new_agent(agent):
                          start_new_session=True)
         print("new_agent: " + agent, file=sys.stderr)
     except Exception as e:  # noqa: BLE001
+        if added_to_seen:
+            with _SEEN_LOCK:
+                _SEEN_AGENTS.discard(agent)
         print("new_agent_hook_error: " + repr(e), file=sys.stderr)
 
 
 def _store_receipt(receipt, note, expect):
+    """Insert a receipt; returns True iff this is the agent's first one."""
     _ensure_storage()
     with _DB_LOCK:
         conn = sqlite3.connect(_db_path())
         try:
+            existing = conn.execute(
+                "SELECT 1 FROM receipts WHERE agent = ? LIMIT 1",
+                (receipt["agent"],),
+            ).fetchone()
             conn.execute(
                 "INSERT INTO receipts (receipt_id, agent, action, url, note,"
                 " expect, checked_at, created_unix, receipt_json)"
@@ -265,6 +320,7 @@ def _store_receipt(receipt, note, expect):
             conn.commit()
         finally:
             conn.close()
+    return existing is None
 
 
 def _get_receipt(receipt_id):
@@ -328,57 +384,107 @@ def _check_host(host):
     return None
 
 
+def _resolve_addrinfo(host, port, timeout):
+    """getaddrinfo with a deadline; raises socket.gaierror on failure/timeout."""
+    result = queue.Queue(maxsize=1)
+
+    def worker():
+        try:
+            result.put((socket.getaddrinfo(
+                host, port, proto=socket.IPPROTO_TCP
+            ), None))
+        except Exception as e:  # noqa: BLE001
+            result.put((None, e))
+
+    threading.Thread(target=worker, daemon=True).start()
+    try:
+        infos, err = result.get(timeout=max(0.01, timeout))
+    except queue.Empty:
+        raise TimeoutError("dns-timeout")
+    if err is not None or infos is None:
+        raise socket.gaierror(str(err))
+    return infos
+
+
+def _parse_http_url(url):
+    """Parse an http(s) URL defensively. Returns ((parts, scheme, host,
+    port), None) or (None, error-string)."""
+    if not isinstance(url, str) or not url:
+        return None, "invalid-url"
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname
+        raw_port = parts.port
+    except ValueError:
+        return None, "invalid-url"
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https"):
+        return None, "unsupported-scheme"
+    if not host:
+        return None, "invalid-url"
+    if raw_port is None:
+        port = 443 if scheme == "https" else 80
+    elif raw_port <= 0:
+        return None, "invalid-url"
+    else:
+        port = raw_port
+    return (parts, scheme, host.strip("[]"), port), None
+
+
 def _fetch_once(url, timeout):
     """Single fetch hop. Returns (status, body, headers, error).
     Anti-rebinding: resolve ONCE, guard the resolved IPs, then connect
     to the guarded IP with SNI/Host preserved - the DNS race window
     between check and connect is closed."""
-    parts = urllib.parse.urlsplit(url)
-    if parts.scheme not in ("http", "https"):
-        return None, None, None, "unsupported-scheme"
-    host = parts.hostname
-    if not host:
-        return None, None, None, "invalid-url"
-    port = parts.port or (443 if parts.scheme == "https" else 80)
-    bare = host.strip("[]")
-    if CONFIG["allow_private"]:
-        sock = None
-        try:
-            sock = socket.create_connection((bare, port), timeout=timeout)
-        except OSError:
-            return None, None, None, "connection-failed"
-    else:
-        # resolve once; guard every resolved address; connect to a guarded one
-        try:
-            infos = socket.getaddrinfo(bare, port, proto=socket.IPPROTO_TCP)
-        except socket.gaierror:
-            try:
-                ipaddress.ip_address(bare)
-            except ValueError:
-                return None, None, None, "unresolvable-host"
-            infos = [(None, None, None, None, (bare, port))]
-        guarded = [info for info in infos
-                   if ipaddress.ip_address(info[4][0]).is_global]
-        if not guarded:
-            return None, None, None, "refused-private-address"
-        sock = None
-        last = None
-        for info in guarded:
-            try:
-                sock = socket.create_connection(info[4], timeout=timeout)
-                break
-            except OSError as e:  # noqa: BLE001
-                last = e
-        if sock is None:
-            return None, None, None, "connection-failed"
-    if parts.scheme == "https":
-        ctx = ssl.create_default_context()
-        sock = ctx.wrap_socket(sock, server_hostname=bare)
-        conn = http.client.HTTPSConnection(bare, port, timeout=timeout, context=ctx)
-    else:
-        conn = http.client.HTTPConnection(bare, port, timeout=timeout)
-    conn.sock = sock   # pinned: no second DNS resolution happens
+    parsed, perr = _parse_http_url(url)
+    if perr:
+        return None, None, None, perr
+    if not _budget_allow():
+        return None, None, None, "fetch-budget-exceeded"
+    parts, scheme, bare, port = parsed
+    sock = None
+    conn = None
     try:
+        if CONFIG["allow_private"]:
+            sock = socket.create_connection((bare, port), timeout=timeout)
+        else:
+            # resolve once; guard every resolved address; connect to guarded
+            try:
+                infos = _resolve_addrinfo(bare, port, timeout)
+            except socket.gaierror:
+                try:
+                    ipaddress.ip_address(bare)
+                except ValueError:
+                    return None, None, None, "unresolvable-host"
+                infos = [(None, None, None, None, (bare, port))]
+            guarded = []
+            for info in infos:
+                try:
+                    if ipaddress.ip_address(info[4][0]).is_global:
+                        guarded.append(info)
+                except ValueError:
+                    continue
+            if not guarded:
+                return None, None, None, "refused-private-address"
+            for info in guarded:
+                try:
+                    sock = socket.create_connection(
+                        info[4], timeout=timeout
+                    )
+                    break
+                except OSError:
+                    sock = None
+            if sock is None:
+                return None, None, None, "connection-failed"
+        if scheme == "https":
+            ctx = ssl.create_default_context()
+            sock = ctx.wrap_socket(sock, server_hostname=bare)
+            conn = http.client.HTTPSConnection(
+                bare, port, timeout=timeout, context=ctx
+            )
+        else:
+            conn = http.client.HTTPConnection(bare, port, timeout=timeout)
+        conn.sock = sock   # pinned: no second DNS resolution happens
         path = parts.path or "/"
         if parts.query:
             path += "?" + parts.query
@@ -405,28 +511,54 @@ def _fetch_once(url, timeout):
     except Exception:
         return None, None, None, "fetch-error"
     finally:
-        try:
-            conn.close()
-        except Exception:
-            pass
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        elif sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
 
 
-def fetch_url(url, timeout):
+def fetch_url(url, timeout, check_robots=False):
     """Fetch with at most MAX_REDIRECTS hops, re-checking each hop.
 
     Returns (status, body, error, final_url); error is None on success.
-    final_url is the URL actually served (after redirects)."""
-    if not _budget_allow():
-        return None, None, "fetch-budget-exceeded", None
+    final_url is the URL actually served (after redirects). The global
+    outbound budget is charged per hop inside _fetch_once. When
+    check_robots is true, every hop (including redirect targets) is
+    checked against robots.txt."""
     current = url
+    deadline = time.monotonic() + max(0.01, timeout)
     for _ in range(MAX_REDIRECTS + 1):
-        status, body, headers, err = _fetch_once(current, timeout)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None, None, "timeout", None
+        if check_robots:
+            try:
+                if _robots_blocks(current, remaining):
+                    return None, None, "blocked-by-robots", None
+            except Exception:
+                pass
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None, None, "timeout", None
+        try:
+            status, body, headers, err = _fetch_once(current, remaining)
+        except Exception:
+            return None, None, "fetch-error", None
         if err:
             return None, None, err, None
         if status in (301, 302, 303, 307, 308) and headers.get("location"):
-            # hop budget already consumed by this iteration
-            nxt = urllib.parse.urljoin(current, headers["location"])
-            if urllib.parse.urlsplit(nxt).scheme not in ("http", "https"):
+            try:
+                nxt = urllib.parse.urljoin(current, headers["location"])
+                nxt_scheme = urllib.parse.urlsplit(nxt).scheme.lower()
+            except ValueError:
+                return None, None, "invalid-url", None
+            if nxt_scheme not in ("http", "https"):
                 return None, None, "unsupported-scheme", None
             current = nxt
             continue
@@ -436,10 +568,13 @@ def fetch_url(url, timeout):
 
 def _robots_blocks(url, timeout):
     """True when robots.txt disallows this path for us / for '*'."""
-    parts = urllib.parse.urlsplit(url)
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
     if not parts.hostname:
         return False
-    key = (parts.scheme, parts.netloc)
+    key = (parts.scheme.lower(), parts.netloc.lower())
     now = time.time()
     rules = None
     with _ROBOTS_LOCK:
@@ -449,7 +584,9 @@ def _robots_blocks(url, timeout):
     if rules is None:
         robots_url = "%s://%s/robots.txt" % (parts.scheme, parts.netloc)
         rules = ([], [])
-        status, body, err, _final = fetch_url(robots_url, timeout)
+        status, body, err, _final = fetch_url(
+            robots_url, timeout, check_robots=False
+        )
         if err is None and 200 <= status < 300 and body:
             rules = _robots_txt_rules(body.decode("utf-8", "replace"))
         with _ROBOTS_LOCK:
@@ -457,31 +594,81 @@ def _robots_blocks(url, timeout):
     disallows, allows = rules
     path = parts.path or "/"
 
-    def _longest_match(prefixes):
-        return max(
-            (len(p) for p in prefixes if path.startswith(p)), default=-1
-        )
+    def _longest_match(patterns):
+        best = -1
+        for pattern in patterns:
+            if _robots_match(pattern, path):
+                best = max(best, len(pattern))
+        return best
 
     return _longest_match(disallows) > _longest_match(allows)
 
 
+def _robots_match(pattern, path):
+    """Robots path pattern matching with * wildcards and optional $ end."""
+    end = pattern.endswith("$")
+    core = pattern[:-1] if end else pattern
+    regex = "^" + ".*".join(re.escape(p) for p in core.split("*"))
+    if end:
+        regex += "$"
+    try:
+        return re.match(regex, path) is not None
+    except re.error:
+        return path.startswith(pattern.replace("*", ""))
+
+
+def _robots_agent_kind(value):
+    token = value.strip().lower()
+    if token == "*":
+        return "wildcard"
+    product = USER_AGENT.split("/", 1)[0].lower()
+    if token == product or token.startswith(product + "/") \
+            or product.startswith(token + "/"):
+        return "specific"
+    return None
+
+
 def _robots_txt_rules(text):
-    """Minimal robots.txt parser: collects Disallow/Allow rules from groups
-    addressed to '*' or to our UA. (Wildcards are simplified away.)"""
-    disallows, allows = [], []
-    applies = False
+    """robots.txt parser: honours multi-UA groups, product tokens,
+    Allow/Disallow wildcards, and prefers specific-UA groups over '*'."""
+    groups = []
+    current = None
+    last_field = None
     for raw in text.splitlines():
         line = raw.split("#", 1)[0].strip()
-        if not line or ":" not in line:
+        if not line:
+            current = None
+            last_field = None
+            continue
+        if ":" not in line:
             continue
         field, _, value = line.partition(":")
         field, value = field.strip().lower(), value.strip()
         if field == "user-agent":
-            applies = value.lower() in ("*", USER_AGENT)
-        elif field == "disallow" and applies and value:
-            disallows.append(value)
-        elif field == "allow" and applies and value:
-            allows.append(value)
+            if current is None or last_field != "user-agent":
+                current = {"agents": [], "rules": []}
+                groups.append(current)
+            current["agents"].append(value)
+            last_field = "user-agent"
+        elif field in ("allow", "disallow"):
+            if current is not None:
+                if value:
+                    current["rules"].append((field, value))
+                last_field = field
+        else:
+            last_field = field
+    specific, wildcard = [], []
+    saw_specific = False
+    for group in groups:
+        kinds = {_robots_agent_kind(v) for v in group["agents"]}
+        if "specific" in kinds:
+            saw_specific = True
+            specific.extend(group["rules"])
+        elif "wildcard" in kinds:
+            wildcard.extend(group["rules"])
+    chosen = specific if saw_specific else wildcard
+    disallows = [value for field, value in chosen if field == "disallow"]
+    allows = [value for field, value in chosen if field == "allow"]
     return disallows, allows
 
 
@@ -494,7 +681,10 @@ def verify_target(url, expect):
     actually fetched: {"digest": sha256 of the fetched bytes (capped at
     256KB), "final_url": the URL actually served, after redirects}."""
     timeout = CONFIG["timeout"]
-    if not (url.startswith("http://") or url.startswith("https://")):
+    if not isinstance(url, str) or not (
+        url.lower().startswith("http://")
+        or url.lower().startswith("https://")
+    ):
         return "error:unsupported-scheme", False, "unsupported-scheme", None
     try:
         if _robots_blocks(url, timeout):
@@ -503,7 +693,12 @@ def verify_target(url, expect):
             )
     except Exception:
         pass  # robots.txt problems never block verification itself
-    status, body, err, final_url = fetch_url(url, timeout)
+    try:
+        status, body, err, final_url = fetch_url(
+            url, timeout, check_robots=True
+        )
+    except Exception:
+        return "error:fetch-error", False, "fetch-error", None
     if err:
         return "error:%s" % err, False, err, None
     text = body.decode("utf-8", "replace")
@@ -544,30 +739,87 @@ def _quota_for(agent):
         if _QUOTA_OVERRIDES["mtime"] != mtime:
             try:
                 with open(path) as f:
-                    _QUOTA_OVERRIDES["limits"] = json.load(f)
+                    raw = json.load(f)
+                if not isinstance(raw, dict):
+                    raise ValueError("quota overrides must be a JSON object")
+                clean = {}
+                for name, value in raw.items():
+                    if (
+                        isinstance(name, str)
+                        and isinstance(value, int)
+                        and not isinstance(value, bool)
+                        and value > 0
+                    ):
+                        clean[name] = value
+                _QUOTA_OVERRIDES["limits"] = clean
                 _QUOTA_OVERRIDES["mtime"] = mtime
             except (OSError, ValueError):
                 _QUOTA_OVERRIDES["mtime"] = mtime   # bad file: keep old
-    return _QUOTA_OVERRIDES["limits"].get(agent, limit)
+    value = _QUOTA_OVERRIDES["limits"].get(agent, limit)
+    if (
+        not isinstance(value, int)
+        or isinstance(value, bool)
+        or value <= 0
+    ):
+        return limit
+    return value
 
 
-def _rate_allow(agent):
+def _rate_check(agent):
+    """Return (allowed, limit) for one per-agent-name rate check."""
     now = time.time()
     with _RATE_LOCK:
         limit = _quota_for(agent)
-        stamps = _RATE_BUCKETS.setdefault(agent, [])
         cutoff = now - 3600
+        if len(_RATE_BUCKETS) > 256:
+            stale = [
+                name for name, stamps in _RATE_BUCKETS.items()
+                if not stamps or stamps[-1] < cutoff
+            ]
+            for name in stale:
+                _RATE_BUCKETS.pop(name, None)
+        stamps = _RATE_BUCKETS.setdefault(agent, [])
         while stamps and stamps[0] < cutoff:
             stamps.pop(0)
         if len(stamps) >= limit:
-            return False
+            return False, limit
         stamps.append(now)
-        return True
+        return True, limit
+
+
+def _rate_allow(agent):
+    return _rate_check(agent)[0]
 
 
 # --------------------------------------------------------------------------
 # Receipts
 # --------------------------------------------------------------------------
+
+def _valid_text(value, limit, allow_controls=False):
+    """Non-empty string of bounded length with no surrogates/NUL; control
+    characters are rejected unless explicitly allowed (note/expect)."""
+    if not isinstance(value, str) or not (0 < len(value) <= limit):
+        return False
+    for ch in value:
+        cp = ord(ch)
+        if cp == 0 or 0xD800 <= cp <= 0xDFFF:
+            return False
+        if not allow_controls and (cp < 0x20 or cp == 0x7F or 0x80 <= cp <= 0x9F):
+            return False
+    return True
+
+
+def _valid_optional_text(value, limit=32 * 1024):
+    if value is None:
+        return True
+    if not isinstance(value, str) or len(value) > limit:
+        return False
+    for ch in value:
+        cp = ord(ch)
+        if cp == 0 or 0xD800 <= cp <= 0xDFFF:
+            return False
+    return True
+
 
 def _safe_final_url(url):
     """final_url comes from a REDIRECT Location header served by the
@@ -580,12 +832,18 @@ def _safe_final_url(url):
     receipt."""
     if not isinstance(url, str) or not url or len(url) > 2048:
         return None
-    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in url):
+    if any(
+        ord(c) < 0x20 or ord(c) == 0x7F or 0xD800 <= ord(c) <= 0xDFFF
+        for c in url
+    ):
         return None
     if any(c.isspace() for c in url):
         return None
-    parts = urllib.parse.urlsplit(url)
-    if parts.scheme not in ("http", "https") or not parts.hostname:
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
         return None
     return url
 
@@ -837,6 +1095,7 @@ receipt content.
 class ReceiptsHandler(http.server.BaseHTTPRequestHandler):
     server_version = USER_AGENT
     protocol_version = "HTTP/1.1"
+    timeout = 15  # client socket timeout (slowloris guard)
 
     # NEVER log requester details (IPs, paths from the wire, user agents).
     def log_message(self, fmt, *args):  # noqa: N802 (stdlib naming)
@@ -863,26 +1122,79 @@ class ReceiptsHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
-    def _read_json_body(self, max_bytes=32 * 1024):
-        try:
-            length = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
-            return None, "bad-content-length"
-        if length < 0 or length > max_bytes:
-            return None, "body-too-large"
-        raw = self.rfile.read(length) if length else b""
+    def _read_json_body(self, max_bytes=32 * 1024, require_object=True):
+        """Read JSON from Content-Length or chunked encoding.
+        Unread/malformed bodies force close_connection to avoid keep-alive
+        desync; on any parse problem the connection is never reused."""
+        te = (self.headers.get("Transfer-Encoding") or "").lower()
+        if "chunked" in te:
+            chunks = []
+            total = 0
+            while True:
+                line = self.rfile.readline(1024)
+                if not line:
+                    self.close_connection = True
+                    return None, "invalid-body"
+                try:
+                    size = int(line.split(b";", 1)[0].strip(), 16)
+                except ValueError:
+                    self.close_connection = True
+                    return None, "invalid-body"
+                if size < 0:
+                    self.close_connection = True
+                    return None, "invalid-body"
+                if size == 0:
+                    while True:
+                        trailer = self.rfile.readline(1024)
+                        if not trailer or trailer in (b"\r\n", b"\n"):
+                            break
+                    break
+                if total + size > max_bytes:
+                    self.close_connection = True
+                    return None, "body-too-large"
+                chunk = self.rfile.read(size)
+                if len(chunk) != size:
+                    self.close_connection = True
+                    return None, "invalid-body"
+                sep = self.rfile.readline(3)
+                if sep not in (b"\r\n", b"\n"):
+                    self.close_connection = True
+                    return None, "invalid-body"
+                chunks.append(chunk)
+                total += size
+            raw = b"".join(chunks)
+        else:
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                self.close_connection = True
+                return None, "bad-content-length"
+            if length < 0:
+                self.close_connection = True
+                return None, "bad-content-length"
+            if length > max_bytes:
+                self.close_connection = True
+                return None, "body-too-large"
+            raw = self.rfile.read(length) if length else b""
+            if len(raw) != length:
+                self.close_connection = True
+                return None, "invalid-body"
         try:
             obj = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (UnicodeDecodeError, ValueError, RecursionError):
             return None, "invalid-json"
-        if not isinstance(obj, dict):
+        if require_object and not isinstance(obj, dict):
             return None, "invalid-json"
         return obj, None
 
     # -- GET ---------------------------------------------------------------
     def do_GET(self):  # noqa: N802
         _ensure_storage()
-        parts = urllib.parse.urlsplit(self.path)
+        try:
+            parts = urllib.parse.urlsplit(self.path)
+        except ValueError:
+            self._send_json(400, {"error": "bad-request-target"})
+            return
         path = parts.path
         if mcp.handle(self, "GET"):
             return
@@ -902,8 +1214,16 @@ class ReceiptsHandler(http.server.BaseHTTPRequestHandler):
             if receipt is None:
                 self._send_json(404, {"error": "receipt-not-found"})
                 return
+            if not _recheck_budget_allow():
+                self._send_json(429, {"error": "recheck-budget-exceeded"})
+                return
             # fresh re-verification NOW, persisted as a RECHECKED event
-            recheck, history = run_recheck(receipt_id)
+            try:
+                recheck, history = run_recheck(receipt_id)
+            except Exception as e:  # noqa: BLE001
+                print("recheck_error: " + repr(e), file=sys.stderr)
+                self._send_json(500, {"error": "recheck-failed"})
+                return
             self._send_json(
                 200,
                 {
@@ -949,7 +1269,11 @@ class ReceiptsHandler(http.server.BaseHTTPRequestHandler):
     # -- POST --------------------------------------------------------------
     def do_POST(self):  # noqa: N802
         _ensure_storage()
-        parts = urllib.parse.urlsplit(self.path)
+        try:
+            parts = urllib.parse.urlsplit(self.path)
+        except ValueError:
+            self._send_json(400, {"error": "bad-request-target"})
+            return
         if mcp.handle(self, "POST"):
             return
         if parts.path != "/v1/verify":
@@ -968,43 +1292,112 @@ class ReceiptsHandler(http.server.BaseHTTPRequestHandler):
         note = body.get("note")
         expect = body.get("expect")
 
-        def _s(v, limit):
-            return isinstance(v, str) and 0 < len(v) <= limit
-
-        if not _s(agent, 200) or not _s(action, 500) or not _s(url, 2048):
+        if (
+            not _valid_text(agent, 200)
+            or not _valid_text(action, 500)
+            or not _valid_text(url, 2048)
+        ):
             self._send_json(
                 400,
                 {"error": "fields 'agent' (<=200 chars), 'action' (<=500) "
                           "and 'url' (<=2048) are required non-empty strings"},
             )
             return
-        if not (url.startswith("http://") or url.startswith("https://")):
+        lower_url = url.lower()
+        if not (lower_url.startswith("http://") or
+                lower_url.startswith("https://")):
             self._send_json(400, {"error": "url must be http or https"})
             return
-        if note is not None and not isinstance(note, str):
+        if not _valid_optional_text(note):
             self._send_json(400, {"error": "'note' must be a string"})
             return
-        if expect is not None and (not isinstance(expect, str) or not expect):
+        if expect is not None and not _valid_text(
+            expect, 32 * 1024, allow_controls=True
+        ):
             self._send_json(
                 400,
                 {"error": "'expect' must be a non-empty string if supplied"},
             )
             return
-        if not _rate_allow(agent):
+        allowed, limit = _rate_check(agent)
+        if not allowed:
             self._send_json(
                 429,
                 {
                     "error": "rate-limit-exceeded",
-                    "limit_per_hour": CONFIG["rate_limit_per_hour"],
+                    "limit_per_hour": limit,
                 },
             )
             return
+        if not _verify_budget_allow():
+            self._send_json(429, {"error": "verify-budget-exceeded"})
+            return
 
-        status, found, _err, obs = verify_target(url, expect)
-        receipt = build_receipt(agent, action, url, status, found, obs)
-        _store_receipt(receipt, note, expect)
-        _notify_new_agent(agent)
+        try:
+            status, found, _err, obs = verify_target(url, expect)
+            receipt = build_receipt(agent, action, url, status, found, obs)
+            is_new_agent = _store_receipt(receipt, note, expect)
+            if is_new_agent and status != "error:fetch-budget-exceeded":
+                _notify_new_agent(agent, is_new=True)
+        except Exception as e:  # noqa: BLE001
+            print("verify_error: " + repr(e), file=sys.stderr)
+            self._send_json(500, {"error": "internal-error"})
+            return
         self._send_json(200, receipt)
+
+    def _unsupported_method(self):
+        if mcp.handle(self, self.command):
+            return
+        payload = json.dumps({"error": "method-not-allowed"}).encode()
+        self.send_response(405)
+        self.send_header("Allow", "GET, POST")
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    do_PUT = _unsupported_method
+    do_DELETE = _unsupported_method
+    do_PATCH = _unsupported_method
+
+
+class ReceiptsHTTPServer(http.server.ThreadingHTTPServer):
+    """ThreadingHTTPServer with a bounded worker count."""
+    daemon_threads = True
+    max_workers = int(os.environ.get("AGENTRECEIPTS_MAX_WORKERS", "64"))
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._workers = threading.BoundedSemaphore(self.max_workers)
+
+    def process_request(self, request, client_address):
+        if not self._workers.acquire(blocking=False):
+            try:
+                request.close()
+            except OSError:
+                pass
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._workers.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._workers.release()
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (
+            ConnectionResetError, BrokenPipeError, TimeoutError,
+            socket.timeout,
+        )):
+            return
+        super().handle_error(request, client_address)
 
 
 def main():
@@ -1028,10 +1421,9 @@ def main():
     CONFIG["port"] = args.port
 
     _ensure_storage()
-    server = http.server.ThreadingHTTPServer(
+    server = ReceiptsHTTPServer(
         (CONFIG["host"], CONFIG["port"]), ReceiptsHandler
     )
-    server.daemon_threads = True
     print(
         "agent-receipts v0 listening on http://%s:%d/ (data dir: %s)"
         % (CONFIG["host"], CONFIG["port"], CONFIG["data_dir"]),
